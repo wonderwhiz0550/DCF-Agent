@@ -3,7 +3,7 @@ Phases 3 & 4: Three-Stage Agentic Research Workflow (Planner -> Researcher -> Cr
 with Supabase RAG + Live Web/News Search (`ddgs`) + Deterministic DCF Sensitivity Tool.
 
 Drop-in replacement for `fetch_genai_stock_analysis()` in ExpectationInvesting_Code.py.
-Uses LangGraph + Gemini 2.5 Flash (primary) with Groq Llama 3.3 70B fallback.
+Uses LangGraph + Gemini 3.5 Flash (primary) with Groq Llama 3.3 70B fallback.
 """
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ class ResearchState(TypedDict):
 
 
 def _call_llm(prompt: str, api_keys: dict[str, str | None], temperature: float = 0.2) -> tuple[str, str]:
-    """Calls Gemini 2.5 Flash first, falling back to Groq Llama 3.3 70B on quota/error."""
+    """Calls Gemini 3.5 Flash first, falling back to Groq Llama 3.3 70B on quota/error."""
     google_key = api_keys.get("GOOGLE_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     groq_key = api_keys.get("GROQ_API_KEY") or os.environ.get("GROQ_API_KEY")
     errors = []
@@ -54,13 +54,13 @@ def _call_llm(prompt: str, api_keys: dict[str, str | None], temperature: float =
 
             client = genai.Client(api_key=google_key)
             resp = client.models.generate_content(
-                model="gemini-2.5-flash-lite",
+                model="gemini-3.5-flash-lite",
                 contents=prompt,
                 config=types.GenerateContentConfig(temperature=temperature),
             )
             text = (resp.text or "").strip()
             if text:
-                return text, "Gemini 2.5 Flash (Agentic RAG + Tools)"
+                return text, "Gemini 3.5 Flash (Agentic RAG + Tools)"
         except Exception as e:
             errors.append(f"Gemini: {e}")
 
