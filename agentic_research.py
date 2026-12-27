@@ -1,14 +1,17 @@
 """
 Phases 3 & 4: Three-Stage Agentic Research Workflow (Planner -> Researcher -> Critic)
-with Supabase RAG + Live Web/News Search (`ddgs`) + Deterministic DCF Sensitivity Tool.
+with Supabase RAG + Live Web/News Search (`ddgs`) + Deterministic DCF Sensitivity Tool
++ Fail-Safe LLM/Embedding Telemetry.
 
 Drop-in replacement for `fetch_genai_stock_analysis()` in ExpectationInvesting_Code.py.
-Uses LangGraph + Gemini 3.5 Flash (primary) with Groq Llama 3.3 70B fallback.
+Uses LangGraph + Gemini 3.5 Flash Lite (primary) with Groq GPT-OSS 120B fallback.
 """
 from __future__ import annotations
 
 import json
 import os
+import time
+import uuid
 from datetime import datetime
 from typing import Any, TypedDict
 from zoneinfo import ZoneInfo
@@ -17,10 +20,20 @@ from langgraph.graph import END, StateGraph
 
 from ExpectationInvesting_Code import MARKET_PRESETS, fetch_genai_stock_analysis
 from rag_store import ingest_us_sec_filings, retrieve_chunks
+from telemetry import (
+    extract_gemini_usage,
+    extract_groq_usage,
+    is_quota_error,
+    log_llm_call,
+)
 from tools import format_sensitivity_block, run_dcf_sensitivity, search_news, search_web
+
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 
 
 class ResearchState(TypedDict):
+    run_id: str
     ticker: str
     company_name: str
     market: str
@@ -41,44 +54,144 @@ class ResearchState(TypedDict):
     run_cfg: dict[str, Any] | None
 
 
-def _call_llm(prompt: str, api_keys: dict[str, str | None], temperature: float = 0.2) -> tuple[str, str]:
-    """Calls Gemini 3.5 Flash first, falling back to Groq Llama 3.3 70B on quota/error."""
+def _call_llm(
+    prompt: str,
+    api_keys: dict[str, str | None],
+    *,
+    stage: str,
+    ticker: str = "",
+    market: str = "US",
+    run_id: str | None = None,
+    iteration: int = 0,
+    temperature: float = 0.2,
+    metadata: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Calls Gemini 3.5 Flash Lite first, falling back to Groq openai/gpt-oss-120b
+    on quota/error. Logs every attempt (including failed primary calls) to Supabase."""
     google_key = api_keys.get("GOOGLE_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     groq_key = api_keys.get("GROQ_API_KEY") or os.environ.get("GROQ_API_KEY")
+    sb_url = api_keys.get("SUPABASE_URL") or os.environ.get("SUPABASE_URL")
+    sb_key = api_keys.get("SUPABASE_KEY") or os.environ.get("SUPABASE_KEY")
+
+    gemini_model = api_keys.get("GEMINI_MODEL") or os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
+    groq_model = api_keys.get("GROQ_MODEL") or os.environ.get("GROQ_MODEL") or DEFAULT_GROQ_MODEL
+
     errors = []
+    attempted_primary = False
 
     if google_key:
+        attempted_primary = True
+        t0 = time.perf_counter()
         try:
             from google import genai
             from google.genai import types
 
             client = genai.Client(api_key=google_key)
             resp = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
+                model=gemini_model,
                 contents=prompt,
                 config=types.GenerateContentConfig(temperature=temperature),
             )
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
             text = (resp.text or "").strip()
-            if text:
-                return text, "Gemini 3.5 Flash (Agentic RAG + Tools)"
+            in_tok, out_tok, reason_tok, total_tok = extract_gemini_usage(resp)
+            if not text:
+                raise RuntimeError("Gemini returned an empty response")
+            log_llm_call(
+                stage=stage,
+                provider="gemini",
+                model=gemini_model,
+                ticker=ticker,
+                market=market,
+                run_id=run_id,
+                is_fallback=False,
+                iteration=iteration,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                reasoning_tokens=reason_tok,
+                total_tokens=total_tok,
+                latency_ms=elapsed_ms,
+                status="success",
+                metadata=metadata,
+                supabase_url=sb_url,
+                supabase_key=sb_key,
+            )
+            return text, f"Gemini ({gemini_model}, Agentic RAG + Tools)"
         except Exception as e:
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            log_llm_call(
+                stage=stage,
+                provider="gemini",
+                model=gemini_model,
+                ticker=ticker,
+                market=market,
+                run_id=run_id,
+                is_fallback=False,
+                iteration=iteration,
+                latency_ms=elapsed_ms,
+                status="quota_429" if is_quota_error(e) else "error",
+                error_msg=f"{type(e).__name__}: {e}",
+                metadata=metadata,
+                supabase_url=sb_url,
+                supabase_key=sb_key,
+            )
             errors.append(f"Gemini: {e}")
 
     if groq_key:
+        t0 = time.perf_counter()
         try:
             from groq import Groq
 
             client = Groq(api_key=groq_key)
             resp = client.chat.completions.create(
-                model="openai/gpt-oss-120b",
+                model=groq_model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=temperature,
                 reasoning_effort="low",
             )
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
             text = (resp.choices[0].message.content or "").strip()
-            if text:
-                return text, "Groq (Agentic RAG + Tools)"
+            in_tok, out_tok, reason_tok, total_tok = extract_groq_usage(resp)
+            if not text:
+                raise RuntimeError("Groq returned an empty response")
+            log_llm_call(
+                stage=stage,
+                provider="groq",
+                model=groq_model,
+                ticker=ticker,
+                market=market,
+                run_id=run_id,
+                is_fallback=attempted_primary,
+                iteration=iteration,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                reasoning_tokens=reason_tok,
+                total_tokens=total_tok,
+                latency_ms=elapsed_ms,
+                status="success",
+                metadata=metadata,
+                supabase_url=sb_url,
+                supabase_key=sb_key,
+            )
+            return text, f"Groq ({groq_model}, Agentic RAG + Tools)"
         except Exception as e:
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            log_llm_call(
+                stage=stage,
+                provider="groq",
+                model=groq_model,
+                ticker=ticker,
+                market=market,
+                run_id=run_id,
+                is_fallback=attempted_primary,
+                iteration=iteration,
+                latency_ms=elapsed_ms,
+                status="quota_429" if is_quota_error(e) else "error",
+                error_msg=f"{type(e).__name__}: {e}",
+                metadata=metadata,
+                supabase_url=sb_url,
+                supabase_key=sb_key,
+            )
             errors.append(f"Groq: {e}")
 
     raise RuntimeError(" | ".join(errors) or "No LLM API key configured (GOOGLE_API_KEY / GROQ_API_KEY).")
@@ -107,7 +220,16 @@ Return ONLY a valid JSON object with two keys:
 
 Return ONLY valid JSON, no prose."""
 
-    raw, provider = _call_llm(prompt, state["api_keys"], temperature=0.1)
+    raw, provider = _call_llm(
+        prompt,
+        state["api_keys"],
+        stage="planner",
+        ticker=state["ticker"],
+        market=state["market"],
+        run_id=state["run_id"],
+        iteration=state["iteration"],
+        temperature=0.1,
+    )
     rag_queries: list[str] = []
     web_queries: list[str] = []
     try:
@@ -157,13 +279,15 @@ def researcher_node(state: ResearchState) -> dict[str, Any]:
     chunks = list(state.get("retrieved_chunks") or [])
     if sb_url and sb_key and g_key:
         if state["iteration"] == 0 and state["market"] == "US":
-            ingest_us_sec_filings(
+            ingest_res = ingest_us_sec_filings(
                 ticker=state["ticker"],
                 supabase_url=sb_url,
                 supabase_key=sb_key,
                 google_api_key=g_key,
                 edgar_user_agent=ua,
+                run_id=state["run_id"],
             )
+            print("INGEST_DEBUG:", ingest_res)
 
         seen_ids = {c.get("id") for c in chunks if c.get("id") is not None}
         active_rag_queries = (
@@ -180,6 +304,8 @@ def researcher_node(state: ResearchState) -> dict[str, Any]:
                     supabase_url=sb_url,
                     supabase_key=sb_key,
                     google_api_key=g_key,
+                    run_id=state["run_id"],
+                    market=state["market"],
                 )
                 for h in hits:
                     if h.get("id") not in seen_ids:
@@ -198,7 +324,6 @@ def researcher_node(state: ResearchState) -> dict[str, Any]:
     )
     for idx, q in enumerate(active_web_queries):
         try:
-            # First query hits fresh news; remaining queries hit general web
             results = (
                 search_news(q, market=state["market"], max_results=4)
                 if idx == 0 and state["iteration"] == 0
@@ -235,7 +360,17 @@ Return ONLY a JSON object with:
 - "rag_gaps": up to 2 short filing search queries
 - "web_gaps": up to 2 short web search queries for recent earnings, legal, or macro updates."""
         try:
-            raw_gaps, _ = _call_llm(gap_prompt, state["api_keys"], temperature=0.1)
+            raw_gaps, _ = _call_llm(
+                gap_prompt,
+                state["api_keys"],
+                stage="critic_gap_check",
+                ticker=state["ticker"],
+                market=state["market"],
+                run_id=state["run_id"],
+                iteration=state["iteration"],
+                temperature=0.1,
+                metadata={"rag_chunks": len(chunks), "web_sources": len(web_hits)},
+            )
             parsed = _parse_json_block(raw_gaps)
             if isinstance(parsed, dict):
                 r_gaps = [str(x) for x in (parsed.get("rag_gaps") or [])[:2]]
@@ -285,18 +420,31 @@ If a figure is unavailable in the evidence, say so rather than inventing it.
 HARD LIMIT: 500 words maximum. No preamble, no disclaimers.
 
 Use exactly these bold markdown headings, in this order:
-**1. Verdict** (Rating Buy/Hold/Avoid with confidence Low/Med/High; bull/base/bear case one line each with exact price target and probability; top 3 catalysts; top 3 risks; what to monitor next quarter)
-**2. Snapshot**
-**3. Technology & Innovation**
-**4. Geopolitics & Supply Chain**
-**5. Macro Sensitivity**
+**1. Snapshot**
+**2. Technology & Innovation**
+**3. Geopolitics & Supply Chain**
+**4. Macro Sensitivity**
 **5. Legal & Regulatory**
 **6. Management & Governance**
-
+**7. Verdict** (Rating Buy/Hold/Avoid with confidence Low/Med/High; bull/base/bear case one line each with exact price target and probability; top 3 catalysts; top 3 risks; what to monitor next quarter)
 
 Style: direct, quantified, bullets. Put the single most important insight in bold. Cite filings or news inline in brackets, e.g. {mk['cite_example']}."""
 
-    brief, provider = _call_llm(synth_prompt, state["api_keys"], temperature=0.25)
+    brief, provider = _call_llm(
+        synth_prompt,
+        state["api_keys"],
+        stage="critic_synthesis",
+        ticker=state["ticker"],
+        market=state["market"],
+        run_id=state["run_id"],
+        iteration=state["iteration"],
+        temperature=0.25,
+        metadata={
+            "rag_chunks": len(chunks),
+            "web_sources": len(web_hits),
+            "has_sensitivity": bool(sens_block),
+        },
+    )
 
     # Append filing + web source footnotes
     seen_filings: list[str] = []
@@ -383,6 +531,7 @@ def fetch_agentic_stock_analysis(
 
     today = datetime.now(ZoneInfo(MARKET_PRESETS[market]["timezone"])).strftime("%d %b %Y")
     initial_state: ResearchState = {
+        "run_id": str(uuid.uuid4()),
         "ticker": ticker,
         "company_name": company_name or ticker,
         "market": market,

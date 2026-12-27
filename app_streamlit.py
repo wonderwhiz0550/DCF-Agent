@@ -9,7 +9,9 @@ from ExpectationInvesting_Code import (
     evaluate_stock,
     fetch_market_data,
 )
+from admin_page import render_admin_dashboard
 from agentic_research import fetch_agentic_stock_analysis
+from telemetry import log_llm_call
 
 try:
     import plotly.graph_objects as go
@@ -75,6 +77,16 @@ def _get_secret(name):
     return val or None
 
 
+# Hidden admin route: visit https://<your-app>.streamlit.app/?view=admin
+if st.query_params.get("view") == "admin":
+    render_admin_dashboard(
+        admin_password=_get_secret("ADMIN_PASSWORD"),
+        supabase_url=_get_secret("SUPABASE_URL"),
+        supabase_key=_get_secret("SUPABASE_KEY"),
+    )
+    st.stop()
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def cached_market_data(ticker, market="US"):
     return fetch_market_data(ticker, market=market)
@@ -82,16 +94,19 @@ def cached_market_data(ticker, market="US"):
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def _cached_ai_call(
-    ticker, company_name, dcf_context, model, market, openai_model, order_tuple, _api_keys, _market_data, _run_cfg
+    ticker,
+    company_name,
+    dcf_context,
+    model,
+    market,
+    openai_model,
+    order_tuple,
+    _api_keys,
+    _market_data,
+    _run_cfg,
+    _cache_probe,
 ):
-    # Enrich keys with Supabase / Groq / SEC EDGAR secrets for Agentic RAG + Tools
-    enriched_keys = {
-        **(_api_keys or {}),
-        "GROQ_API_KEY": _get_secret("GROQ_API_KEY"),
-        "SUPABASE_URL": _get_secret("SUPABASE_URL"),
-        "SUPABASE_KEY": _get_secret("SUPABASE_KEY"),
-        "SEC_EDGAR_USER_AGENT": _get_secret("SEC_EDGAR_USER_AGENT"),
-    }
+    _cache_probe["fresh"] = True
     text, err, provider, note = fetch_agentic_stock_analysis(
         ticker,
         company_name=company_name,
@@ -100,7 +115,7 @@ def _cached_ai_call(
         market=market,
         openai_model=openai_model,
         order=list(order_tuple),
-        api_keys=enriched_keys,
+        api_keys=_api_keys,
         market_data=_market_data,
         run_cfg=_run_cfg,
     )
@@ -116,6 +131,16 @@ def make_cached_ai_fetcher(current_run_cfg):
             mdata = cached_market_data(ticker, market=market)
         except Exception:
             mdata = None
+        enriched_keys = {
+            **(api_keys or {}),
+            "GROQ_API_KEY": _get_secret("GROQ_API_KEY"),
+            "SUPABASE_URL": _get_secret("SUPABASE_URL"),
+            "SUPABASE_KEY": _get_secret("SUPABASE_KEY"),
+            "SEC_EDGAR_USER_AGENT": _get_secret("SEC_EDGAR_USER_AGENT"),
+            "GEMINI_MODEL": _get_secret("GEMINI_MODEL"),
+            "GROQ_MODEL": _get_secret("GROQ_MODEL"),
+        }
+        cache_probe = {"fresh": False}
         try:
             text, provider, note = _cached_ai_call(
                 ticker,
@@ -125,10 +150,23 @@ def make_cached_ai_fetcher(current_run_cfg):
                 market,
                 openai_model,
                 tuple(order or config["ai_provider_order"]),
-                api_keys,
+                enriched_keys,
                 mdata,
                 current_run_cfg,
+                cache_probe,
             )
+            if not cache_probe["fresh"]:
+                log_llm_call(
+                    stage="cache_hit",
+                    provider="cache",
+                    model="st.cache_data",
+                    ticker=ticker,
+                    market=market,
+                    status="success",
+                    metadata={"ttl_hours": 6},
+                    supabase_url=enriched_keys.get("SUPABASE_URL"),
+                    supabase_key=enriched_keys.get("SUPABASE_KEY"),
+                )
             return text, None, provider, note
         except Exception as e:
             return None, str(e), None, None
@@ -161,8 +199,8 @@ def render_plotly_histogram(result):
         go.Histogram(
             x=shown,
             nbinsx=50,
-            marker_color="#f59e0b",      
-            marker_line_color="#92400e",  
+            marker_color="#38bdf8",
+            marker_line_color="#0f172a",
             marker_line_width=1,
             opacity=0.82,
             hovertemplate=f"Intrinsic Value: {sym}%{{x:,.2f}}<br>Simulations: %{{y}}<extra></extra>",
@@ -194,15 +232,15 @@ def render_plotly_histogram(result):
         line_width=0,
         annotation_text=f"{conf:.0%} CI ({sym}{lo:,.0f} - {sym}{hi:,.0f})",
         annotation_position="bottom right",
-        annotation_font_color="#334155",
+        annotation_font_color="#cbd5e1",
     )
     fig.update_layout(
         title=f"Monte Carlo Valuation for {result['ticker']} ({len(prices):,} simulations)",
         xaxis_title=f"Intrinsic Value per Share ({sym})",
         yaxis_title="Frequency",
-        template="plotly_white",
-        paper_bgcolor="white",
-        plot_bgcolor="white",
+        template="plotly_dark",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(15, 23, 42, 0.45)",
         margin=dict(l=20, r=20, t=50, b=40),
         showlegend=False,
     )
