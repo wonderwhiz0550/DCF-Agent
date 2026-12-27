@@ -111,7 +111,7 @@ config = {
     "random_seed": 42,                    # deterministic by default for reproducible runs & caching
     # AI brief settings
     "include_ai_analysis": True,
-    "gemini_model": "gemini-2.5-flash-lite",
+    "gemini_model": "gemini-3.5-flash-lite",
     "openai_model": "gpt-4.1",            # any model that supports the Responses API
     "ai_provider_order": ["gemini", "openai"],  # tried in this order; missing keys are skipped
     "google_api_key": None,               # optional override; falls back to GOOGLE_API_KEY env var
