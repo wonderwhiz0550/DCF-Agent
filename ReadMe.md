@@ -27,7 +27,7 @@ Designed to run smoothly on **8 GB RAM laptops** and within **Streamlit Communit
 * **Planner Node:** Reads the DCF output, warnings, and implied growth gap to generate targeted filing (`rag_queries`) and live news/macro (`web_queries`) search plans.
 * **Researcher Node:** Executes vector retrieval from Supabase, runs free live web/news searches via `ddgs`, and computes exact deterministic **Bear / Base / Bull** price targets and stress-test shocks using `run_dcf_sensitivity()`.
 * **Critic & Synthesizer Node:** Verifies evidence coverage (looping back once if gaps exist) and synthesizes a concise, 500-word, 7-section investment brief with inline citations and source links.
-* **Resilient Free LLM Stack:** Uses **`gemini-2.5-flash-lite`** as primary with automatic fallback to **Groq (`openai/gpt-oss-120b`)**.
+* **Resilient Free LLM Stack:** Uses **`gemini-3.5-flash-lite`** as primary with automatic fallback to **Groq (`openai/gpt-oss-120b`)**.
 
 ---
 
@@ -61,7 +61,7 @@ flowchart TD
     end
 
     subgraph LLM ["Free LLM Layer"]
-        L1[Primary: Gemini 2.5 Flash-Lite]
+        L1[Primary: Gemini 3.5 Flash-Lite]
         L2[Fallback: Groq openai/gpt-oss-120b]
     end
 
