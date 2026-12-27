@@ -70,13 +70,14 @@ def _call_llm(prompt: str, api_keys: dict[str, str | None], temperature: float =
 
             client = Groq(api_key=groq_key)
             resp = client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+                model="openai/gpt-oss-120b",
                 messages=[{"role": "user", "content": prompt}],
                 temperature=temperature,
+                reasoning_effort="low",
             )
             text = (resp.choices[0].message.content or "").strip()
             if text:
-                return text, "Groq Llama 3.3 70B (Agentic RAG + Tools)"
+                return text, "Groq (Agentic RAG + Tools)"
         except Exception as e:
             errors.append(f"Groq: {e}")
 
