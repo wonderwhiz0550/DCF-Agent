@@ -253,7 +253,16 @@ Return ONLY valid JSON, no prose."""
             f"{state['company_name']} {macro_hint} news",
             f"{state['company_name']} antitrust lawsuit regulatory update",
         ]
- 
+    _run_cfg = state.get("run_cfg") or {}
+    _run_id = state.get("run_id") or _run_cfg.get("run_id", "")
+    _ticker = state.get("ticker", "")
+    _market = state.get("market") or _run_cfg.get("market", "US")
+
+    print(
+        f"[PLANNER] run_id={_run_id} ticker={_ticker} market={_market} "
+        f"rag_queries={rag_queries} | web_queries={web_queries}",
+        flush=True,
+    )
     return {"rag_queries": rag_queries, "web_queries": web_queries, "provider_used": provider}
 
 
