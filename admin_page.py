@@ -21,25 +21,6 @@ from supabase import Client, create_client
 import streamlit as st
 from supabase import create_client
 
-if st.button("Test Telemetry Insert"):
-    url = st.secrets.get("SUPABASE_URL")
-    key = st.secrets.get("SUPABASE_KEY")
-    st.write("URL set:", bool(url), "| Key set:", bool(key))
-    try:
-        sb = create_client(url, key)
-        res = sb.table("llm_usage_logs").insert({
-            "stage": "debug_test",
-            "provider": "manual",
-            "model": "test",
-            "ticker": "TEST",
-            "market": "US",
-            "status": "success",
-        }).execute()
-        st.success(f"Insert OK: {res.data}")
-    except Exception as e:
-        st.error(f"{type(e).__name__}: {e}")
-
-
 
 
 _NUMERIC_COLS = (
