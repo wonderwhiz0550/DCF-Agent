@@ -834,13 +834,14 @@ If a figure is unavailable in the evidence, say so rather than inventing it.
 HARD LIMIT: 500 words maximum. No preamble, no disclaimers.
 
 Use exactly these bold markdown headings, in this order:
-**1. Snapshot**
-**2. Technology & Innovation**
-**3. Geopolitics & Supply Chain**
-**4. Macro Sensitivity**
-**5. Legal & Regulatory**
-**6. Management & Governance**
-**7. Verdict** (Rating Buy/Hold/Avoid with confidence Low/Med/High; bull/base/bear case one line each with exact price target and probability; top 3 catalysts; top 3 risks; what to monitor next quarter)
+**1. Verdict** (Rating Buy/Hold/Avoid with confidence Low/Med/High; bull/base/bear case one line each with exact price target and probability; top 3 catalysts; top 3 risks; what to monitor next quarter)
+**2. Snapshot**
+**3. Technology & Innovation**
+**4. Geopolitics & Supply Chain**
+**5. Macro Sensitivity**
+**6. Legal & Regulatory**
+**7. Management & Governance**
+
 
 Style: direct, quantified, bullets. Put the single most important insight in bold. Cite filings or news inline in brackets, e.g. {mk['cite_example']}."""
 
