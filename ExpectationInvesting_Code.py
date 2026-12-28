@@ -6,7 +6,11 @@ web apps, CLI scripts, notebooks, or unit tests.
 
 Method: multi-stage free-cash-flow-to-equity (FCFE) DCF discounted at cost of
 equity (CAPM), with:
-  - optional margin mean-reversion during the transition phase,
+  - optional margin mean-reversion (over the transition phase or a custom
+    near-term fade window),
+  - CapEx-cycle diagnostics (CapEx/D&A, OCF margin, historical FCF margin,
+    owner-earnings check) with side-by-side normalized sensitivity and opt-in
+    normalization,
   - optional balance-sheet excess net cash addition (max(cash - debt, 0)),
   - correlated Monte Carlo simulation over growth, discount rate, terminal
     growth, FCF margin, and exit multiple,
@@ -98,7 +102,12 @@ config = {
     # shared valuation parameters
     "high_growth_period": 8,              # years at base growth
     "transition_period": 5,               # years fading linearly to terminal growth
-    "target_fcf_margin": None,            # optional float; fades FCF margin during transition if set
+    "target_fcf_margin": None,            # optional float; fades FCF margin toward this target
+    "margin_fade_years": None,            # None = fade over transition_period; int = fade over Years 1..M
+    "normalize_capex_cycle": False,       # opt-in: auto-fade FCF margin when CapEx/D&A >= threshold
+    "capex_cycle_threshold": 1.5,         # CapEx / D&A level that flags a heavy investment cycle
+    "capex_normalization_years": 5,       # years over which CapEx intensity normalizes in the check/opt-in
+    "maintenance_capex_da_mult": 1.15,    # steady-state CapEx / D&A buffer for inflation & modest growth
     "sensitivity_range": 0.04,            # std-dev of growth; other std-devs scale from this
     "num_monte_carlo_sims": 10000,
     "terminal_method": "exit_multiple",   # "exit_multiple" (P/FCF) or "perpetual_growth"
@@ -185,16 +194,83 @@ def _pick(df, names, mode):
     return None
 
 
-def _free_cash_flow(cf, mode):
-    """Returns (fcf, capex_found). Yahoo reports capex as a negative number, so use -abs()."""
+def _pick_series(df, names):
+    """Returns the first matching row as a newest-first pandas Series, or None."""
+    if df is None or getattr(df, "empty", True):
+        return None
+    df = df.sort_index(axis=1, ascending=False)
+    for name in names:
+        if name in df.index:
+            return df.loc[name]
+    return None
+
+
+def _cash_flow_components(cf, mode):
+    """Returns (fcf, ocf, capex_abs, capex_found).
+    Yahoo reports capex as a negative number, so capex_abs is always non-negative."""
+    ocf = _pick(cf, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"], mode)
+    capex_raw = _pick(cf, ["Capital Expenditure", "Purchase Of PPE", "Capital Expenditure Reported"], mode)
+    capex_abs = abs(capex_raw) if _ok(capex_raw) else None
+
     fcf = _pick(cf, ["Free Cash Flow"], mode)
     if fcf is not None:
-        return fcf, True
-    ocf = _pick(cf, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"], mode)
+        if capex_abs is None and _ok(ocf):
+            implied_capex = ocf - fcf
+            if implied_capex >= 0:
+                capex_abs = float(implied_capex)
+        return float(fcf), (float(ocf) if _ok(ocf) else None), capex_abs, True
+
     if ocf is None:
-        return None, False
-    capex = _pick(cf, ["Capital Expenditure"], mode)
-    return ocf - abs(capex if capex is not None else 0.0), capex is not None
+        return None, None, capex_abs, False
+    return float(ocf - (capex_abs if capex_abs is not None else 0.0)), float(ocf), capex_abs, (capex_abs is not None)
+
+
+def _depreciation_amortization(cf, fin, mode):
+    """Extracts Depreciation & Amortization (positive) on the same period basis as FCF."""
+    da = _pick(
+        cf,
+        [
+            "Depreciation And Amortization",
+            "Depreciation Amortization Depletion",
+            "Depreciation",
+        ],
+        mode,
+    )
+    if not _ok(da):
+        da = _pick(
+            fin,
+            [
+                "Reconciled Depreciation",
+                "Depreciation And Amortization In Income Statement",
+            ],
+            mode,
+        )
+    return float(abs(da)) if (_ok(da) and abs(da) > 0) else None
+
+
+def _annual_fcf_margin_history(fin_a, cf_a, rev_names):
+    """Annual FCF / Revenue aligned by fiscal year-end column (newest first)."""
+    rev_s = _pick_series(fin_a, rev_names)
+    if rev_s is None:
+        return []
+    fcf_s = _pick_series(cf_a, ["Free Cash Flow"])
+    ocf_s = _pick_series(cf_a, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"])
+    capex_s = _pick_series(cf_a, ["Capital Expenditure", "Purchase Of PPE", "Capital Expenditure Reported"])
+
+    margins = []
+    for col in rev_s.index:
+        rv = rev_s.get(col)
+        if not (_ok(rv) and rv > 0):
+            continue
+        fv = fcf_s.get(col) if (fcf_s is not None and col in fcf_s.index) else None
+        if not _ok(fv) and ocf_s is not None and col in ocf_s.index:
+            ov = ocf_s.get(col)
+            cv = capex_s.get(col) if (capex_s is not None and col in capex_s.index) else None
+            if _ok(ov) and _ok(cv):
+                fv = float(ov) - abs(float(cv))
+        if _ok(fv):
+            margins.append(float(fv) / float(rv))
+    return margins
 
 
 def _estimate_beta(ticker, info_beta, market):
@@ -283,24 +359,21 @@ def fetch_market_data(ticker, market="US", max_retries=3):
             fin_a, cf_a = stock.financials, stock.cashflow
 
             rev_names = ["Total Revenue", "Operating Revenue"]
-            rev, (fcf, capex_found), basis = (
-                _pick(fin_q, rev_names, "ttm"),
-                _free_cash_flow(cf_q, "ttm"),
-                "TTM",
-            )
+            rev = _pick(fin_q, rev_names, "ttm")
+            fcf, ocf, capex, capex_found = _cash_flow_components(cf_q, "ttm")
+            basis = "TTM"
             if rev is None or fcf is None:  # use one consistent period for both
-                rev, (fcf, capex_found), basis = (
-                    _pick(fin_a, rev_names, "annual"),
-                    _free_cash_flow(cf_a, "annual"),
-                    "Latest fiscal year",
-                )
+                rev = _pick(fin_a, rev_names, "annual")
+                fcf, ocf, capex, capex_found = _cash_flow_components(cf_a, "annual")
+                basis = "Latest fiscal year"
 
-            # Stock-based compensation, on the same period basis as FCF
-            sbc = (
-                _pick(cf_q, ["Stock Based Compensation"], "ttm")
-                if basis == "TTM"
-                else _pick(cf_a, ["Stock Based Compensation"], "annual")
-            )
+            period_mode = "ttm" if basis == "TTM" else "annual"
+            period_cf = cf_q if basis == "TTM" else cf_a
+            period_fin = fin_q if basis == "TTM" else fin_a
+
+            # Stock-based compensation & D&A, on the same period basis as FCF
+            sbc = _pick(period_cf, ["Stock Based Compensation"], period_mode)
+            da = _depreciation_amortization(period_cf, period_fin, period_mode)
 
             # Balance-sheet cash and debt for excess net cash calculation
             cash = info.get("totalCash")
@@ -317,12 +390,10 @@ def fetch_market_data(ticker, market="US", max_retries=3):
                 total_debt = _balance_sheet_item(stock, ["Total Debt"])
 
             rev_hist = []
-            if fin_a is not None and not fin_a.empty:
-                for name in rev_names:
-                    if name in fin_a.index:
-                        s = fin_a.sort_index(axis=1, ascending=False).loc[name].dropna()
-                        rev_hist = [float(v) for v in s.values]
-                        break
+            rev_s = _pick_series(fin_a, rev_names)
+            if rev_s is not None:
+                rev_hist = [float(v) for v in rev_s.dropna().values]
+            fcf_margin_hist = _annual_fcf_margin_history(fin_a, cf_a, rev_names)
 
             # Share count. Preferred: market cap / price, which covers ALL share classes (GOOGL, BRK-B).
             market_cap = info.get("marketCap") or _fast_info(stock, "marketCap", "market_cap")
@@ -362,12 +433,16 @@ def fetch_market_data(ticker, market="US", max_retries=3):
                 "price": float(price),
                 "revenue": float(rev),
                 "fcf": float(fcf),
+                "ocf": float(ocf) if _ok(ocf) else None,
+                "capex": float(capex) if _ok(capex) else None,
+                "da": float(da) if _ok(da) else None,
                 "capex_found": capex_found,
                 "basis": basis,
                 "sbc": float(sbc) if _ok(sbc) else None,
                 "cash": float(cash) if _ok(cash) else None,
                 "total_debt": float(total_debt) if _ok(total_debt) else None,
                 "rev_history": rev_hist,
+                "fcf_margin_history": fcf_margin_hist,
                 "shares": float(shares),
                 "share_mismatch": share_mismatch,
                 "shares_source": shares_source,
@@ -418,6 +493,66 @@ def revenue_cagr(history):
     return float(np.clip((vals[0] / vals[n]) ** (1 / n) - 1, -0.10, 0.30))
 
 
+def _capex_cycle_diagnostics(
+    revenue,
+    fcf_margin,
+    ocf,
+    capex,
+    da,
+    fcf_margin_history,
+    sbc,
+    sbc_adjusted,
+    cfg,
+):
+    """Detects peak growth-CapEx investment cycles and estimates a conservative
+    steady-state FCF margin bound (never exceeding historical median when available).
+    """
+    ocf_margin = (ocf / revenue) if (_ok(ocf) and revenue > 0) else None
+    capex_intensity = (abs(capex) / revenue) if (_ok(capex) and revenue > 0) else None
+    capex_to_da = (abs(capex) / da) if (_ok(capex) and _ok(da) and da > 0) else None
+
+    hist_vals = [float(m) for m in (fcf_margin_history or []) if _ok(m)]
+    hist_fcf_margin = float(np.median(hist_vals)) if len(hist_vals) >= 2 else None
+
+    sbc_ded = float(sbc) if (sbc_adjusted and _ok(sbc) and sbc > 0) else 0.0
+    maint_mult = float(cfg.get("maintenance_capex_da_mult", 1.15))
+
+    owner_earnings = None
+    owner_earnings_margin = None
+    steady_state_margin = None
+    if _ok(ocf) and _ok(da) and da > 0 and revenue > 0:
+        owner_earnings = float(ocf - da - sbc_ded)
+        owner_earnings_margin = owner_earnings / revenue
+        steady_state_margin = float(ocf - maint_mult * da - sbc_ded) / revenue
+
+    threshold = float(cfg.get("capex_cycle_threshold", 1.5))
+    flagged = bool(_ok(capex_to_da) and capex_to_da >= threshold)
+
+    suggested_target = None
+    if flagged and _ok(steady_state_margin) and steady_state_margin > 0:
+        # Guardrail: bound by historical median FCF margin when available so structurally
+        # capital-intensive businesses (utilities, airlines) are never artificially inflated.
+        if _ok(hist_fcf_margin) and hist_fcf_margin > 0:
+            candidate = min(hist_fcf_margin, steady_state_margin)
+        else:
+            cap = min(0.40, ocf_margin - 0.05) if _ok(ocf_margin) else 0.40
+            candidate = min(steady_state_margin, cap)
+        # Only suggest normalization when the steady-state lift is economically meaningful (+200 bps)
+        if candidate > fcf_margin + 0.02:
+            suggested_target = float(candidate)
+
+    return {
+        "ocf_margin": ocf_margin,
+        "capex_intensity": capex_intensity,
+        "capex_to_da": capex_to_da,
+        "hist_fcf_margin": hist_fcf_margin,
+        "owner_earnings": owner_earnings,
+        "owner_earnings_margin": owner_earnings_margin,
+        "capex_cycle_flagged": flagged,
+        "suggested_target_fcf_margin": suggested_target,
+    }
+
+
 def dcf_per_share(
     revenue,
     margin,
@@ -429,12 +564,16 @@ def dcf_per_share(
     cfg,
     target_margin=None,
     excess_cash_per_share=0.0,
+    margin_fade_years=None,
 ):
     """Vectorised multi-stage FCFE DCF.
     margin, g0, r, tg, mult are arrays of shape (n,).
     Growth = g0 for `high_growth_period` years, then fades linearly to tg over `transition_period`.
-    If `target_margin` is provided (scalar or shape (n,)), FCF margin also fades linearly from
-    `margin` to `target_margin` over `transition_period`.
+    If `target_margin` is provided (scalar or shape (n,)):
+      - when `margin_fade_years` is None (default): FCF margin fades linearly from `margin`
+        to `target_margin` during `transition_period` (legacy behavior).
+      - when `margin_fade_years` is a positive integer M: FCF margin fades linearly over
+        Years 1..M and holds at `target_margin` thereafter (models a near-term CapEx cycle).
     """
     H = int(cfg["high_growth_period"])
     T = max(int(cfg["transition_period"]), 1)
@@ -447,7 +586,11 @@ def dcf_per_share(
 
     if target_margin is not None:
         tm = np.broadcast_to(np.asarray(target_margin, dtype=float), margin.shape)
-        margins = margin[:, None] + (tm - margin)[:, None] * fade[None, :]
+        if margin_fade_years is not None and int(margin_fade_years) > 0:
+            m_fade = np.clip(years / int(margin_fade_years), 0.0, 1.0)
+        else:
+            m_fade = fade
+        margins = margin[:, None] + (tm - margin)[:, None] * m_fade[None, :]
     else:
         margins = margin[:, None]
 
@@ -472,6 +615,7 @@ def solve_implied_growth(
     cfg,
     target_margin=None,
     excess_cash_per_share=0.0,
+    margin_fade_years=None,
     lo=-0.50,
     hi=1.50,
     iters=60,
@@ -502,6 +646,7 @@ def solve_implied_growth(
                 cfg,
                 target_margin=tm_arr,
                 excess_cash_per_share=excess_cash_per_share,
+                margin_fade_years=margin_fade_years,
             )[0]
         )
 
@@ -530,6 +675,8 @@ def monte_carlo_simulation(
     shares,
     cfg,
     excess_cash_per_share=0.0,
+    target_margin=None,
+    margin_fade_years=None,
 ):
     """Correlated Monte Carlo simulation. Returns ALL simulated per-share values
     (no filtering, so skew isn't hidden)."""
@@ -567,11 +714,19 @@ def monte_carlo_simulation(
     tg = np.clip(draws[:, 2], 0.0, 0.08)
     tg = np.minimum(tg, r - float(cfg["min_spread"]))  # guarantees r - tg >= min_spread
     margin_factor = np.clip(draws[:, 3], 0.3, 1.7)
-    margin = fcf_margin * margin_factor
     mult = np.clip(draws[:, 4], 3.0, 80.0)
 
-    target_m = cfg.get("target_fcf_margin")
-    target_margin_arr = (float(target_m) * margin_factor) if target_m is not None else None
+    tm_val = target_margin if target_margin is not None else cfg.get("target_fcf_margin")
+    mf_years = margin_fade_years if margin_fade_years is not None else cfg.get("margin_fade_years")
+
+    if fcf_margin < 0 and tm_val is not None and float(tm_val) > 0:
+        # When starting FCF is temporarily negative during a buildout, a positive margin draw (>1)
+        # should narrow the deficit rather than amplify it.
+        margin = fcf_margin * (2.0 - margin_factor)
+    else:
+        margin = fcf_margin * margin_factor
+
+    target_margin_arr = (float(tm_val) * margin_factor) if tm_val is not None else None
 
     return dcf_per_share(
         revenue,
@@ -584,6 +739,7 @@ def monte_carlo_simulation(
         cfg,
         target_margin=target_margin_arr,
         excess_cash_per_share=excess_cash_per_share,
+        margin_fade_years=mf_years,
     )
 
 
@@ -665,7 +821,7 @@ def _build_prompt(ticker, company, context, today, market):
     return f"""You are a senior equity research analyst. Produce a decision-oriented investment brief on {company} ({ticker}) as of {today}. Use current data from search (latest results, filings, news). If a figure is unavailable or uncertain, say so rather than estimating. {mk['research_note']}
 
 Our quantitative model (FCFE DCF with Monte Carlo) reports: {context}
-Treat this as one input. In the Verdict, state whether you agree or disagree with it and why.
+Treat this as one input. In the Verdict, state whether you agree or disagree with it and why. If the quantitative context flags a heavy CapEx cycle (CapEx/D&A >= 1.5x), explicitly assess whether elevated CapEx is high-ROIC growth investment (making trough-FCF DCF overly pessimistic) or structural capital intensity before concluding on valuation.
 
 HARD LIMIT: 500 words maximum. No preamble, no disclaimers, no restating the question.
 
@@ -860,6 +1016,7 @@ def evaluate_stock(ticker, config_in=None, market_data_fetcher=None, ai_fetcher=
 
     price, revenue, shares = d["price"], d["revenue"], d["shares"]
     fcf_reported, sbc = d["fcf"], d.get("sbc")
+    ocf, capex, da = d.get("ocf"), d.get("capex"), d.get("da")
     cash, total_debt = d.get("cash"), d.get("total_debt")
 
     warnings = []
@@ -877,12 +1034,32 @@ def evaluate_stock(ticker, config_in=None, market_data_fetcher=None, ai_fetcher=
                 "SBC adjustment is enabled, but Yahoo Finance reported no stock-based compensation "
                 "for this period; using unadjusted FCF."
             )
-    elif _ok(sbc) and fcf_reported > 0 and sbc / fcf_reported > 0.15:
-        warnings.append(
-            f"Stock-based compensation is {sbc / fcf_reported:.0%} of reported FCF, so FCF may "
-            "overstate owner earnings. Consider enabling the SBC adjustment."
-        )
     fcf_margin = fcf / revenue
+
+    # ---- CapEx-cycle diagnostics (always computed; opt-in for primary DCF) -
+    capex_diag = _capex_cycle_diagnostics(
+        revenue=revenue,
+        fcf_margin=fcf_margin,
+        ocf=ocf,
+        capex=capex,
+        da=da,
+        fcf_margin_history=d.get("fcf_margin_history"),
+        sbc=sbc,
+        sbc_adjusted=sbc_adjusted,
+        cfg=cfg,
+    )
+
+    if not cfg.get("adjust_for_sbc") and _ok(sbc) and fcf_reported > 0 and sbc / fcf_reported > 0.15:
+        sbc_note = (
+            f"Stock-based compensation is {sbc / fcf_reported:.0%} of reported FCF"
+            + (
+                f" (though only {sbc / ocf:.0%} of OCF; peak CapEx is compressing FCF)"
+                if (capex_diag["capex_cycle_flagged"] and _ok(ocf) and ocf > 0 and sbc / ocf <= 0.10)
+                else ", so FCF may overstate owner earnings"
+            )
+            + ". Consider enabling the SBC adjustment."
+        )
+        warnings.append(sbc_note)
 
     # ---- Balance-sheet excess net cash (non-operating cash above debt) -----
     net_cash = (cash - total_debt) if (_ok(cash) and _ok(total_debt)) else None
@@ -897,9 +1074,21 @@ def evaluate_stock(ticker, config_in=None, market_data_fetcher=None, ai_fetcher=
     else:
         base_growth = float(cfg["default_analyst_growth_rate"])
 
-    target_margin = cfg.get("target_fcf_margin")
-    if target_margin is not None:
-        target_margin = float(target_margin)
+    user_target_margin = cfg.get("target_fcf_margin")
+    target_margin = float(user_target_margin) if user_target_margin is not None else None
+    margin_fade_years = cfg.get("margin_fade_years")
+    norm_years = max(int(cfg.get("capex_normalization_years", 5)), 1)
+
+    capex_normalized_applied = False
+    if (
+        cfg.get("normalize_capex_cycle")
+        and target_margin is None
+        and capex_diag["suggested_target_fcf_margin"] is not None
+    ):
+        target_margin = capex_diag["suggested_target_fcf_margin"]
+        if margin_fade_years is None:
+            margin_fade_years = norm_years
+        capex_normalized_applied = True
 
     # ---- Data-quality warnings ---------------------------------------------
     if market == "US" and ticker.endswith((".NS", ".BO")):
@@ -913,7 +1102,7 @@ def evaluate_stock(ticker, config_in=None, market_data_fetcher=None, ai_fetcher=
         warnings.append("Four quarters of data were not available; used the latest fiscal year for revenue and FCF.")
     if not d["capex_found"]:
         warnings.append("Capital expenditure not found; FCF may be overstated.")
-    if fcf_margin <= 0:
+    if fcf_margin <= 0 and (target_margin is None or target_margin <= 0):
         warnings.append("Free cash flow is negative; a cash-flow DCF is not meaningful for this company.")
     if d["sector"] in ("Financial Services", "Real Estate"):
         warnings.append(
@@ -953,6 +1142,8 @@ def evaluate_stock(ticker, config_in=None, market_data_fetcher=None, ai_fetcher=
         shares,
         cfg,
         excess_cash_per_share=excess_cash_per_share,
+        target_margin=target_margin,
+        margin_fade_years=margin_fade_years,
     )
     paths = paths[np.isfinite(paths)]
     if paths.size == 0:
@@ -973,6 +1164,7 @@ def evaluate_stock(ticker, config_in=None, market_data_fetcher=None, ai_fetcher=
             cfg,
             target_margin=one(target_margin) if target_margin is not None else None,
             excess_cash_per_share=excess_cash_per_share,
+            margin_fade_years=margin_fade_years,
         )[0]
     )
 
@@ -988,7 +1180,78 @@ def evaluate_stock(ticker, config_in=None, market_data_fetcher=None, ai_fetcher=
         cfg,
         target_margin=target_margin,
         excess_cash_per_share=excess_cash_per_share,
+        margin_fade_years=margin_fade_years,
     )
+
+    # ---- Side-by-side normalized CapEx-cycle sensitivity (deterministic) ---
+    norm_base_case = None
+    norm_implied_growth = None
+    sug_m = capex_diag["suggested_target_fcf_margin"]
+    if capex_diag["capex_cycle_flagged"] and sug_m is not None:
+        if capex_normalized_applied:
+            norm_base_case = base_case
+            norm_implied_growth = implied_growth
+        else:
+            norm_base_case = float(
+                dcf_per_share(
+                    revenue,
+                    one(fcf_margin),
+                    one(base_growth),
+                    one(ke),
+                    one(tg_base),
+                    one(cfg["exit_multiple"]),
+                    shares,
+                    cfg,
+                    target_margin=one(sug_m),
+                    excess_cash_per_share=excess_cash_per_share,
+                    margin_fade_years=norm_years,
+                )[0]
+            )
+            norm_implied_growth = solve_implied_growth(
+                price,
+                revenue,
+                fcf_margin,
+                ke,
+                cfg["terminal_growth_rate"],
+                cfg["exit_multiple"],
+                shares,
+                cfg,
+                target_margin=sug_m,
+                excess_cash_per_share=excess_cash_per_share,
+                margin_fade_years=norm_years,
+            )
+
+    if capex_diag["capex_cycle_flagged"]:
+        c_da = capex_diag["capex_to_da"]
+        c_rev = capex_diag["capex_intensity"]
+        o_m = capex_diag["ocf_margin"]
+        h_m = capex_diag["hist_fcf_margin"]
+        msg = (
+            f"Heavy CapEx cycle detected: CapEx is {c_da:.1f}x D&A"
+            + (f" ({c_rev:.1%} of revenue)" if _ok(c_rev) else "")
+            + f", compressing current FCF margin ({fcf_margin:.1%})"
+            + (f" vs OCF margin ({o_m:.1%})" if _ok(o_m) else "")
+            + (f" and historical median FCF margin ({h_m:.1%})" if _ok(h_m) else "")
+            + "."
+        )
+        if capex_normalized_applied:
+            msg += (
+                f" CapEx normalization is enabled: primary valuation fades FCF margin from "
+                f"{fcf_margin:.1%} to {target_margin:.1%} over {margin_fade_years}y."
+            )
+        elif _ok(norm_base_case) and user_target_margin is None:
+            norm_imp_str = (
+                f" and market-implied growth falls to {norm_implied_growth:.1%}"
+                if _ok(norm_implied_growth)
+                else ""
+            )
+            msg += (
+                f" Holding trough CapEx into terminal value may understate value: if FCF margin "
+                f"normalizes to {sug_m:.1%} over {norm_years}y, base value rises to "
+                f"{sym}{norm_base_case:,.2f}{norm_imp_str}. Enable `normalize_capex_cycle` or "
+                f"set `target_fcf_margin` to model this directly."
+            )
+        warnings.append(msg)
 
     conf = float(cfg["confidence_level"])
     mean_price = float(np.mean(paths))
@@ -1006,12 +1269,37 @@ def evaluate_stock(ticker, config_in=None, market_data_fetcher=None, ai_fetcher=
     genai_text, genai_error, genai_provider, genai_note = None, None, None, None
     if cfg.get("include_ai_analysis", True):
         implied_str = f"; market-implied growth {implied_growth:.1%}" if implied_growth is not None else ""
+        fade_str = ""
+        if target_margin is not None:
+            fade_str = (
+                f" fading to {target_margin:.1%} over {margin_fade_years}y"
+                if margin_fade_years
+                else f" fading to {target_margin:.1%} in transition"
+            )
+        capex_ctx = ""
+        if capex_diag["capex_cycle_flagged"]:
+            capex_ctx = f"; heavy CapEx cycle (CapEx {capex_diag['capex_to_da']:.1f}x D&A"
+            if _ok(capex_diag["capex_intensity"]):
+                capex_ctx += f", {capex_diag['capex_intensity']:.0%} of rev"
+            if _ok(capex_diag["ocf_margin"]):
+                capex_ctx += f", OCF margin {capex_diag['ocf_margin']:.1%}"
+            if _ok(capex_diag["hist_fcf_margin"]):
+                capex_ctx += f", hist FCF margin {capex_diag['hist_fcf_margin']:.1%}"
+            capex_ctx += ")"
+            if not capex_normalized_applied and _ok(norm_base_case) and _ok(sug_m):
+                capex_ctx += (
+                    f"; normalized-CapEx check ({sug_m:.1%} FCF margin over {norm_years}y): "
+                    f"base {sym}{norm_base_case:,.0f}"
+                    + (f", implied growth {norm_implied_growth:.1%}" if _ok(norm_implied_growth) else "")
+                )
+
         context = (
             f"price {sym}{price:,.0f}; median intrinsic value {sym}{median_price:,.0f} "
             f"({conf:.0%} range {sym}{lo:,.0f}-{sym}{hi:,.0f}); {status_label}; "
             f"probability value > price {np.mean(paths > price):.0%}; cost of equity {ke:.1%}; "
             f"base growth {base_growth:.1%}{implied_str}; FCF margin {fcf_margin:.1%}"
-            + (f" fading to {target_margin:.1%}" if target_margin is not None else "")
+            + fade_str
+            + capex_ctx
             + ("; FCF is after stock-based compensation" if sbc_adjusted else "")
             + (f"; includes {sym}{excess_cash_per_share:,.2f}/sh excess net cash" if excess_cash_per_share > 0 else "")
         )
@@ -1042,6 +1330,7 @@ def evaluate_stock(ticker, config_in=None, market_data_fetcher=None, ai_fetcher=
         "free_cash_flow": fcf,
         "fcf_margin": fcf_margin,
         "target_fcf_margin": target_margin,
+        "margin_fade_years": margin_fade_years,
         "genai_analysis": genai_text,
         # company & market metadata
         "ticker": ticker,
@@ -1065,6 +1354,20 @@ def evaluate_stock(ticker, config_in=None, market_data_fetcher=None, ai_fetcher=
         "hist_revenue_cagr": hist_cagr,
         "data_basis": d["basis"],
         "fcf_reported": fcf_reported,
+        "ocf": ocf,
+        "capex": capex,
+        "da": da,
+        "ocf_margin": capex_diag["ocf_margin"],
+        "capex_intensity": capex_diag["capex_intensity"],
+        "capex_to_da": capex_diag["capex_to_da"],
+        "hist_fcf_margin": capex_diag["hist_fcf_margin"],
+        "owner_earnings": capex_diag["owner_earnings"],
+        "owner_earnings_margin": capex_diag["owner_earnings_margin"],
+        "capex_cycle_flagged": capex_diag["capex_cycle_flagged"],
+        "capex_normalized_applied": capex_normalized_applied,
+        "suggested_target_fcf_margin": sug_m,
+        "normalized_base_case_price": norm_base_case,
+        "normalized_implied_growth_rate": norm_implied_growth,
         "sbc": sbc,
         "sbc_adjusted": sbc_adjusted,
         "cash": cash,

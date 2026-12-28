@@ -225,6 +225,23 @@ def render_plotly_histogram(result):
         annotation_position="top right",
         annotation_font_color="#4ade80",
     )
+    norm_base = result.get("normalized_base_case_price")
+    if (
+        result.get("capex_cycle_flagged")
+        and not result.get("capex_normalized_applied")
+        and norm_base is not None
+        and np.isfinite(norm_base)
+        and norm_base > 0
+    ):
+        fig.add_vline(
+            x=norm_base,
+            line_width=2,
+            line_dash="dot",
+            line_color="#fbbf24",
+            annotation_text=f"Norm. CapEx ({sym}{norm_base:,.0f})",
+            annotation_position="bottom left",
+            annotation_font_color="#fbbf24",
+        )
     fig.add_vrect(
         x0=lo,
         x1=hi,
@@ -245,6 +262,109 @@ def render_plotly_histogram(result):
         showlegend=False,
     )
     st.plotly_chart(fig, use_container_width=True)
+
+
+def _render_capex_diagnostics(result, sym):
+    """Displays CapEx-cycle diagnostics prominently when flagged, or inside an expander otherwise."""
+    ocf = result.get("ocf")
+    capex = result.get("capex")
+    da = result.get("da")
+    capex_to_da = result.get("capex_to_da")
+    if ocf is None and capex is None and da is None:
+        return
+
+    flagged = bool(result.get("capex_cycle_flagged"))
+    applied = bool(result.get("capex_normalized_applied"))
+    ocf_m = result.get("ocf_margin")
+    capex_int = result.get("capex_intensity")
+    hist_m = result.get("hist_fcf_margin")
+    oe = result.get("owner_earnings")
+    oe_m = result.get("owner_earnings_margin")
+    sug_m = result.get("suggested_target_fcf_margin")
+    norm_base = result.get("normalized_base_case_price")
+    norm_ig = result.get("normalized_implied_growth_rate")
+
+    def _draw_body():
+        c = st.columns(4)
+        with c[0]:
+            st.metric(
+                "🏗️ CapEx / D&A",
+                f"{capex_to_da:.2f}x" if capex_to_da is not None else "n/a",
+                delta=f"{capex_int:.1%} of rev" if capex_int is not None else None,
+                delta_color="off",
+                help="CapEx >= 1.5x D&A typically indicates an active growth-investment buildout.",
+            )
+        with c[1]:
+            st.metric(
+                "💵 OCF Margin",
+                f"{ocf_m:.1%}" if ocf_m is not None else "n/a",
+                delta=f"vs {result['fcf_margin']:.1%} FCF",
+                delta_color="off",
+            )
+        with c[2]:
+            st.metric(
+                "📊 Hist. FCF Margin",
+                f"{hist_m:.1%}" if hist_m is not None else "n/a",
+                delta=f"OE: {oe_m:.1%}" if oe_m is not None else None,
+                delta_color="off",
+                help="Median annual historical FCF margin; OE = (OCF − D&A) / Revenue.",
+            )
+        with c[3]:
+            if applied:
+                mf = result.get("margin_fade_years")
+                st.metric(
+                    "⚖️ CapEx Normalization",
+                    f"{result['target_fcf_margin']:.1%}",
+                    delta=f"Applied over {mf}y" if mf else "Applied",
+                    delta_color="off",
+                    help="Primary DCF & Monte Carlo are fading FCF margin to this steady-state bound.",
+                )
+            elif norm_base is not None:
+                st.metric(
+                    "⚖️ Normalized Base",
+                    f"{sym}{norm_base:,.2f}",
+                    delta=f"Implied g: {norm_ig:.1%}" if norm_ig is not None else None,
+                    delta_color="off",
+                    help=(
+                        f"Side-by-side deterministic check fading FCF margin to conservative "
+                        f"steady-state bound ({sug_m:.1%})."
+                    ),
+                )
+            elif flagged:
+                st.metric(
+                    "⚖️ CapEx Normalization",
+                    "Not Triggered",
+                    delta="Hist. margin low",
+                    delta_color="off",
+                    help="Historical FCF margin does not support a meaningful steady-state uplift.",
+                )
+            else:
+                st.metric(
+                    "⚖️ Owner Earnings",
+                    format_large_number(oe, sym) if oe is not None else "n/a",
+                    delta=f"{oe_m:.1%} margin" if oe_m is not None else None,
+                    delta_color="off",
+                )
+
+        parts = []
+        if ocf is not None:
+            parts.append(f"OCF: {format_large_number(ocf, sym)}")
+        if capex is not None:
+            parts.append(f"CapEx: {format_large_number(capex, sym)}")
+        if da is not None:
+            parts.append(f"D&A: {format_large_number(da, sym)}")
+        if oe is not None:
+            parts.append(f"Owner Earnings (OCF − D&A): {format_large_number(oe, sym)}")
+        if parts:
+            st.caption("  ·  ".join(parts))
+
+    if flagged or applied:
+        with st.container(border=True):
+            st.markdown("##### 🏗️ CapEx-Cycle Diagnostics")
+            _draw_body()
+    else:
+        with st.expander("🔍 Cash Flow & CapEx Quality Breakdown", expanded=False):
+            _draw_body()
 
 
 def render_results(result, status, plot_bytes):
@@ -296,11 +416,12 @@ def render_results(result, status, plot_bytes):
         if result.get("excess_cash_per_share", 0) > 0
         else ""
     )
-    margin_note = (
-        f"  ·  Target FCF margin: {result['target_fcf_margin']:.1%}"
-        if result.get("target_fcf_margin") is not None
-        else ""
-    )
+    margin_note = ""
+    if result.get("target_fcf_margin") is not None:
+        mf = result.get("margin_fade_years")
+        fade_lbl = f" over {mf}y" if mf else " in transition"
+        auto_lbl = ", auto CapEx-norm" if result.get("capex_normalized_applied") else ""
+        margin_note = f"  ·  Target FCF margin: {result['target_fcf_margin']:.1%}{fade_lbl}{auto_lbl}"
     st.caption(
         f"{cl}% simulated range: {sym}{result['ci_lower']:,.0f} to {sym}{result['ci_upper']:,.0f}  ·  "
         f"Base case: {sym}{result['base_case_price']:,.0f}  ·  "
@@ -308,6 +429,8 @@ def render_results(result, status, plot_bytes):
         f"Beta: {beta} ({result['beta_source']})  ·  "
         f"Data basis: {result['data_basis']}{cash_note}{margin_note}"
     )
+
+    _render_capex_diagnostics(result, sym)
 
     for w in result.get("warnings", []):
         st.warning(w)
@@ -367,6 +490,25 @@ with left:
                 value=bool(config["include_excess_cash"]),
                 help="Adds max(cash & short-term investments - total debt, 0) per share to FCFE value.",
             )
+            normalize_capex_cycle = st.checkbox(
+                "Normalize peak CapEx cycles (auto-fade FCF margin)",
+                value=bool(config.get("normalize_capex_cycle", False)),
+                help=(
+                    "When CapEx/D&A >= 1.5x, fades trough FCF margin toward a conservative steady-state "
+                    "bound (capped at historical median FCF margin) inside the primary DCF & Monte Carlo."
+                ),
+            )
+            capex_normalization_years = (
+                st.slider(
+                    "CapEx Normalization Window (Years)",
+                    2,
+                    10,
+                    int(config.get("capex_normalization_years", 5)),
+                    help="Number of years (Years 1..M) over which CapEx intensity normalizes.",
+                )
+                if normalize_capex_cycle
+                else int(config.get("capex_normalization_years", 5))
+            )
 
         with tabs[1]:  # Growth
             growth_source = st.radio(
@@ -394,15 +536,24 @@ with left:
                 key=f"tg_{market}",
             )
             fade_margin = st.checkbox(
-                "Fade FCF margin during transition",
+                "Fade FCF margin manually",
                 value=False,
-                help="Linearly fades current FCF margin toward the target margin below over the transition period.",
+                help="Linearly fades current FCF margin toward the target margin below.",
             )
-            target_fcf_margin = (
-                st.slider("Target Terminal FCF Margin", 0.01, 0.50, 0.20, 0.005)
-                if fade_margin
-                else None
-            )
+            target_fcf_margin = None
+            margin_fade_years = None
+            if fade_margin:
+                target_fcf_margin = st.slider("Target FCF Margin", 0.01, 0.50, 0.20, 0.005)
+                fade_timing = st.radio(
+                    "Margin fade timing",
+                    ["transition", "near_term"],
+                    format_func=lambda x: "During transition period" if x == "transition" else "Near-term (Years 1..M)",
+                    horizontal=True,
+                )
+                if fade_timing == "near_term":
+                    margin_fade_years = st.slider("Margin Fade Window (Years)", 1, 10, 5)
+                if normalize_capex_cycle:
+                    st.caption("Manual Target FCF Margin overrides auto CapEx-cycle normalization.")
 
         with tabs[2]:  # Discount
             risk_free_rate = st.slider(
@@ -466,6 +617,9 @@ run_cfg = {
     "high_growth_period": high_growth_period,
     "transition_period": transition_period,
     "target_fcf_margin": target_fcf_margin,
+    "margin_fade_years": margin_fade_years,
+    "normalize_capex_cycle": normalize_capex_cycle,
+    "capex_normalization_years": int(capex_normalization_years),
     "sensitivity_range": sensitivity_range,
     "num_monte_carlo_sims": int(num_monte_carlo_sims),
     "terminal_method": terminal_method,
