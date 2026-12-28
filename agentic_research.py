@@ -1,6 +1,6 @@
 """
 Phases 3 & 4: Three-Stage Agentic Research Workflow (Planner -> Researcher -> Critic)
-with Supabase RAG + Live Web/News Search (`ddgs`) + Deterministic DCF Sensitivity Tool
+with Supabase RAG + Live Web/News Search (`ddgs`) + CapEx-Aware Deterministic DCF Sensitivity
 + Fail-Safe LLM/Embedding Telemetry.
 
 Drop-in replacement for `fetch_genai_stock_analysis()` in ExpectationInvesting_Code.py.
@@ -8,6 +8,7 @@ Uses LangGraph + Gemini 3.5 Flash Lite (primary) with Groq GPT-OSS 120B fallback
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import time
@@ -16,9 +17,18 @@ from datetime import datetime
 from typing import Any, TypedDict
 from zoneinfo import ZoneInfo
 
+import numpy as np
 from langgraph.graph import END, StateGraph
 
-from ExpectationInvesting_Code import MARKET_PRESETS, fetch_genai_stock_analysis
+import ExpectationInvesting_Code as _ei
+from ExpectationInvesting_Code import (
+    MARKET_PRESETS,
+    cost_of_equity,
+    dcf_per_share,
+    fetch_genai_stock_analysis,
+    revenue_cagr,
+    solve_implied_growth,
+)
 from rag_store import ingest_us_sec_filings, retrieve_chunks
 from telemetry import (
     extract_gemini_usage,
@@ -26,7 +36,7 @@ from telemetry import (
     is_quota_error,
     log_llm_call,
 )
-from tools import format_sensitivity_block, run_dcf_sensitivity, search_news, search_web
+from tools import search_news, search_web
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
@@ -52,6 +62,392 @@ class ResearchState(TypedDict):
     api_keys: dict[str, str | None]
     market_data: dict[str, Any] | None
     run_cfg: dict[str, Any] | None
+
+
+def _ok(x: Any) -> bool:
+    return x is not None and isinstance(x, (int, float, np.floating, np.integer)) and np.isfinite(x)
+
+
+def _scale_margins(fcf_margin: float, factor: float, target_margin: float | None) -> tuple[float, float | None]:
+    """Scales current and target FCF margins consistently with Monte Carlo sign handling."""
+    if fcf_margin < 0 and target_margin is not None and target_margin > 0:
+        m_scaled = fcf_margin * (2.0 - factor)
+    else:
+        m_scaled = fcf_margin * factor
+    tm_scaled = (target_margin * factor) if target_margin is not None else None
+    return m_scaled, tm_scaled
+
+
+def _dcf_call(
+    revenue: float,
+    margin: float,
+    g0: float,
+    r: float,
+    tg: float,
+    mult: float,
+    shares: float,
+    cfg: dict[str, Any],
+    *,
+    target_margin: float | None,
+    excess_cash_per_share: float,
+    margin_fade_years: int | None,
+) -> float:
+    one = lambda x: np.array([float(x)])
+    kwargs: dict[str, Any] = {
+        "target_margin": one(target_margin) if target_margin is not None else None,
+        "excess_cash_per_share": excess_cash_per_share,
+    }
+    if "margin_fade_years" in inspect.signature(dcf_per_share).parameters:
+        kwargs["margin_fade_years"] = margin_fade_years
+    return float(
+        dcf_per_share(
+            revenue,
+            one(margin),
+            one(g0),
+            one(r),
+            one(tg),
+            one(mult),
+            shares,
+            cfg,
+            **kwargs,
+        )[0]
+    )
+
+
+def _solve_implied_call(
+    price: float,
+    revenue: float,
+    fcf_margin: float,
+    r: float,
+    tg: float,
+    mult: float,
+    shares: float,
+    cfg: dict[str, Any],
+    *,
+    target_margin: float | None,
+    excess_cash_per_share: float,
+    margin_fade_years: int | None,
+) -> float | None:
+    kwargs: dict[str, Any] = {
+        "target_margin": target_margin,
+        "excess_cash_per_share": excess_cash_per_share,
+    }
+    if "margin_fade_years" in inspect.signature(solve_implied_growth).parameters:
+        kwargs["margin_fade_years"] = margin_fade_years
+    return solve_implied_growth(
+        price,
+        revenue,
+        fcf_margin,
+        r,
+        tg,
+        mult,
+        shares,
+        cfg,
+        **kwargs,
+    )
+
+
+def compute_dcf_sensitivity(
+    market_data: dict[str, Any] | None,
+    run_cfg: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Deterministic Bear/Base/Bull + Reverse DCF scenarios mirroring
+    ExpectationInvesting_Code.evaluate_stock (including CapEx-cycle normalization,
+    near-term margin fade, SBC adjustment, and excess net cash)."""
+    if not market_data:
+        return {}
+
+    defaults = getattr(_ei, "_DEFAULTS", _ei.config)
+    cfg = {**defaults, **(run_cfg or {})}
+    market = cfg.get("market", "US")
+    sym = MARKET_PRESETS.get(market, MARKET_PRESETS["US"])["currency_symbol"]
+
+    price = market_data.get("price")
+    revenue = market_data.get("revenue")
+    fcf_reported = market_data.get("fcf")
+    shares = market_data.get("shares")
+    if not (_ok(price) and _ok(revenue) and _ok(fcf_reported) and _ok(shares)):
+        return {}
+    if revenue <= 0 or shares <= 0 or price <= 0:
+        return {}
+
+    sbc = market_data.get("sbc")
+    fcf = float(fcf_reported)
+    sbc_adjusted = False
+    if cfg.get("adjust_for_sbc") and _ok(sbc) and sbc > 0:
+        fcf = float(fcf_reported) - float(sbc)
+        sbc_adjusted = True
+    fcf_margin = fcf / float(revenue)
+
+    cash = market_data.get("cash")
+    total_debt = market_data.get("total_debt")
+    excess_cash_per_share = 0.0
+    if cfg.get("include_excess_cash") and _ok(cash) and _ok(total_debt):
+        excess_cash_per_share = max(float(cash) - float(total_debt), 0.0) / float(shares)
+
+    ke = cost_of_equity(market_data.get("beta"), cfg)
+    hist_cagr = revenue_cagr(market_data.get("rev_history") or [])
+    if cfg.get("growth_source") == "historical" and hist_cagr is not None:
+        base_growth = hist_cagr
+    else:
+        base_growth = float(cfg["default_analyst_growth_rate"])
+
+    # Mirror CapEx-cycle diagnostics from ExpectationInvesting_Code
+    capex_diag_fn = getattr(_ei, "_capex_cycle_diagnostics", None)
+    if callable(capex_diag_fn):
+        capex_diag = capex_diag_fn(
+            revenue=float(revenue),
+            fcf_margin=fcf_margin,
+            ocf=market_data.get("ocf"),
+            capex=market_data.get("capex"),
+            da=market_data.get("da"),
+            fcf_margin_history=market_data.get("fcf_margin_history"),
+            sbc=sbc,
+            sbc_adjusted=sbc_adjusted,
+            cfg=cfg,
+        )
+    else:
+        capex_diag = {
+            "ocf_margin": None,
+            "capex_intensity": None,
+            "capex_to_da": None,
+            "hist_fcf_margin": None,
+            "owner_earnings": None,
+            "owner_earnings_margin": None,
+            "capex_cycle_flagged": False,
+            "suggested_target_fcf_margin": None,
+        }
+
+    user_tm = cfg.get("target_fcf_margin")
+    target_margin = float(user_tm) if user_tm is not None else None
+    margin_fade_years = cfg.get("margin_fade_years")
+    norm_years = max(int(cfg.get("capex_normalization_years", 5)), 1)
+
+    capex_normalized_applied = False
+    if (
+        cfg.get("normalize_capex_cycle")
+        and target_margin is None
+        and capex_diag["suggested_target_fcf_margin"] is not None
+    ):
+        target_margin = float(capex_diag["suggested_target_fcf_margin"])
+        if margin_fade_years is None:
+            margin_fade_years = norm_years
+        capex_normalized_applied = True
+
+    min_spread = float(cfg.get("min_spread", 0.02))
+    tg_cfg = float(cfg["terminal_growth_rate"])
+    mult_base = float(cfg["exit_multiple"])
+
+    # Base Case (exact model means)
+    tg_base = min(tg_cfg, ke - min_spread)
+    base_val = _dcf_call(
+        float(revenue),
+        fcf_margin,
+        base_growth,
+        ke,
+        tg_base,
+        mult_base,
+        float(shares),
+        cfg,
+        target_margin=target_margin,
+        excess_cash_per_share=excess_cash_per_share,
+        margin_fade_years=margin_fade_years,
+    )
+
+    # Bear Case: -3% growth, -15% margin, +100bps Ke, -20% multiple
+    g_bear = max(base_growth - 0.03, -0.20)
+    r_bear = min(ke + 0.01, 0.30)
+    tg_bear = min(tg_cfg, r_bear - min_spread)
+    m_bear, tm_bear = _scale_margins(fcf_margin, 0.85, target_margin)
+    mult_bear = max(mult_base * 0.80, 3.0)
+    bear_val = _dcf_call(
+        float(revenue),
+        m_bear,
+        g_bear,
+        r_bear,
+        tg_bear,
+        mult_bear,
+        float(shares),
+        cfg,
+        target_margin=tm_bear,
+        excess_cash_per_share=excess_cash_per_share,
+        margin_fade_years=margin_fade_years,
+    )
+
+    # Bull Case: +3% growth, +10% margin, -75bps Ke, +15% multiple
+    g_bull = min(base_growth + 0.03, 0.40)
+    r_bull = max(ke - 0.0075, 0.06)
+    tg_bull = min(tg_cfg, r_bull - min_spread)
+    m_bull, tm_bull = _scale_margins(fcf_margin, 1.10, target_margin)
+    mult_bull = min(mult_base * 1.15, 80.0)
+    bull_val = _dcf_call(
+        float(revenue),
+        m_bull,
+        g_bull,
+        r_bull,
+        tg_bull,
+        mult_bull,
+        float(shares),
+        cfg,
+        target_margin=tm_bull,
+        excess_cash_per_share=excess_cash_per_share,
+        margin_fade_years=margin_fade_years,
+    )
+
+    implied_growth = _solve_implied_call(
+        float(price),
+        float(revenue),
+        fcf_margin,
+        ke,
+        tg_cfg,
+        mult_base,
+        float(shares),
+        cfg,
+        target_margin=target_margin,
+        excess_cash_per_share=excess_cash_per_share,
+        margin_fade_years=margin_fade_years,
+    )
+
+    # Side-by-side normalized CapEx check (when flagged but not enabled on primary DCF)
+    norm_base = None
+    norm_implied_growth = None
+    sug_m = capex_diag["suggested_target_fcf_margin"]
+    if capex_diag["capex_cycle_flagged"] and sug_m is not None:
+        if capex_normalized_applied:
+            norm_base = base_val
+            norm_implied_growth = implied_growth
+        else:
+            norm_base = _dcf_call(
+                float(revenue),
+                fcf_margin,
+                base_growth,
+                ke,
+                tg_base,
+                mult_base,
+                float(shares),
+                cfg,
+                target_margin=float(sug_m),
+                excess_cash_per_share=excess_cash_per_share,
+                margin_fade_years=norm_years,
+            )
+            norm_implied_growth = _solve_implied_call(
+                float(price),
+                float(revenue),
+                fcf_margin,
+                ke,
+                tg_cfg,
+                mult_base,
+                float(shares),
+                cfg,
+                target_margin=float(sug_m),
+                excess_cash_per_share=excess_cash_per_share,
+                margin_fade_years=norm_years,
+            )
+
+    # Reference valuation at historical 3y revenue CAGR when user slider diverges materially
+    hist_growth_base = None
+    if hist_cagr is not None and abs(hist_cagr - base_growth) > 0.05:
+        hist_growth_base = _dcf_call(
+            float(revenue),
+            fcf_margin,
+            hist_cagr,
+            ke,
+            tg_base,
+            mult_base,
+            float(shares),
+            cfg,
+            target_margin=target_margin,
+            excess_cash_per_share=excess_cash_per_share,
+            margin_fade_years=margin_fade_years,
+        )
+
+    return {
+        "currency_symbol": sym,
+        "price": float(price),
+        "ke": ke,
+        "base_growth": base_growth,
+        "hist_revenue_cagr": hist_cagr,
+        "fcf_margin": fcf_margin,
+        "target_fcf_margin": target_margin,
+        "margin_fade_years": margin_fade_years,
+        "exit_multiple": mult_base,
+        "terminal_method": cfg.get("terminal_method", "exit_multiple"),
+        "bear_case": bear_val,
+        "base_case": base_val,
+        "bull_case": bull_val,
+        "implied_growth": implied_growth,
+        "hist_growth_base": hist_growth_base,
+        "capex_cycle_flagged": capex_diag["capex_cycle_flagged"],
+        "capex_normalized_applied": capex_normalized_applied,
+        "capex_to_da": capex_diag["capex_to_da"],
+        "capex_intensity": capex_diag["capex_intensity"],
+        "ocf_margin": capex_diag["ocf_margin"],
+        "hist_fcf_margin": capex_diag["hist_fcf_margin"],
+        "suggested_target_fcf_margin": sug_m,
+        "norm_years": norm_years,
+        "normalized_base_case": norm_base,
+        "normalized_implied_growth": norm_implied_growth,
+    }
+
+
+def format_dcf_sensitivity_block(sens: dict[str, Any]) -> str:
+    """Formats deterministic DCF scenarios & CapEx diagnostics cleanly for the Critic prompt."""
+    if not sens or not _ok(sens.get("base_case")):
+        return ""
+
+    sym = sens["currency_symbol"]
+    tm = sens.get("target_fcf_margin")
+    mf = sens.get("margin_fade_years")
+    if tm is not None:
+        margin_desc = (
+            f"FCF margin {sens['fcf_margin']:.1%} fading to {tm:.1%} over {mf}y"
+            if mf
+            else f"FCF margin {sens['fcf_margin']:.1%} fading to {tm:.1%} in transition"
+        )
+    else:
+        margin_desc = f"constant FCF margin {sens['fcf_margin']:.1%}"
+
+    ig = sens.get("implied_growth")
+    ig_str = f"{ig:.1%}" if _ok(ig) else "n/a"
+
+    lines = [
+        "DETERMINISTIC DCF SCENARIO TOOL (exact outputs aligned with active UI settings):",
+        f"- Active Assumptions: Growth {sens['base_growth']:.1%}, Ke {sens['ke']:.2%}, "
+        f"{margin_desc}, Exit Multiple {sens['exit_multiple']:.0f}x ({sens['terminal_method']}).",
+        f"- Market-Implied Growth (Reverse DCF): {ig_str} (to justify market price {sym}{sens['price']:,.2f}).",
+        f"- Bear Case: {sym}{sens['bear_case']:,.2f} (-3% growth, -15% margin, +100bps Ke, -20% multiple).",
+        f"- Base Case: {sym}{sens['base_case']:,.2f} (exact active model means).",
+        f"- Bull Case: {sym}{sens['bull_case']:,.2f} (+3% growth, +10% margin, -75bps Ke, +15% multiple).",
+    ]
+
+    if _ok(sens.get("hist_growth_base")) and _ok(sens.get("hist_revenue_cagr")):
+        lines.append(
+            f"- Growth Slider Reference: Historical 3y revenue CAGR is {sens['hist_revenue_cagr']:.1%} "
+            f"(vs active growth input {sens['base_growth']:.1%}); at historical CAGR with active margin "
+            f"assumptions, deterministic Base Case is {sym}{sens['hist_growth_base']:,.2f}."
+        )
+
+    if sens.get("capex_cycle_flagged"):
+        parts = [f"CapEx/D&A = {sens['capex_to_da']:.2f}x"]
+        if _ok(sens.get("capex_intensity")):
+            parts.append(f"CapEx = {sens['capex_intensity']:.1%} of revenue")
+        if _ok(sens.get("ocf_margin")):
+            parts.append(f"OCF margin = {sens['ocf_margin']:.1%}")
+        if _ok(sens.get("hist_fcf_margin")):
+            parts.append(f"Historical median FCF margin = {sens['hist_fcf_margin']:.1%}")
+        capex_line = "- CapEx-Cycle Diagnostics: " + "; ".join(parts) + "."
+        if sens.get("capex_normalized_applied"):
+            capex_line += " (CapEx normalization IS already reflected in Bear/Base/Bull and Market-Implied Growth above.)"
+        elif _ok(sens.get("normalized_base_case")) and _ok(sens.get("suggested_target_fcf_margin")):
+            nig = sens.get("normalized_implied_growth")
+            nig_str = f", normalized implied growth {nig:.1%}" if _ok(nig) else ""
+            capex_line += (
+                f" Side-by-side normalized check (fading FCF margin to {sens['suggested_target_fcf_margin']:.1%} "
+                f"over {sens['norm_years']}y): Base {sym}{sens['normalized_base_case']:,.2f}{nig_str}."
+            )
+        lines.append(capex_line)
+
+    return "\n".join(lines)
 
 
 def _call_llm(
@@ -211,11 +607,17 @@ def _parse_json_block(raw: str) -> Any:
 # --------------------------------------------------------------------------- #
 def planner_node(state: ResearchState) -> dict[str, Any]:
     macro_hint = "Fed rates, US tariffs, DOJ/FTC/SEC" if state["market"] == "US" else "RBI policy, INR, SEBI/CCI"
+    capex_hint = (
+        " Note: the DCF context flags a heavy CapEx cycle, so dedicate at least one filing query and one web query "
+        "to CapEx guidance, depreciation/gross-margin trajectory, backlog/RPO, and return on invested capital (ROIC)."
+        if "heavy CapEx cycle" in (state.get("dcf_context") or "")
+        else ""
+    )
     prompt = f"""You are a senior equity research planner analyzing {state['company_name']} ({state['ticker']}, market: {state['market']}) as of {state['today']}.
-Quantitative DCF model context: {state['dcf_context']}
+Quantitative DCF model context: {state['dcf_context']}{capex_hint}
 
 Return ONLY a valid JSON object with two keys:
-1. "rag_queries": a list of 4 concise queries to search the company's regulatory filings (10-K / 10-Q / Annual Report) for moats/R&D, geographic revenue & supply chain, debt/macro sensitivity, and legal/governance risks.
+1. "rag_queries": a list of 4 concise queries to search the company's regulatory filings (10-K / 10-Q / Annual Report) for moats/R&D, geographic revenue & supply chain, debt/macro/CapEx sensitivity, and legal/governance risks.
 2. "web_queries": a list of 3 concise queries to search recent news & web for latest quarterly earnings/guidance, recent catalysts, and {macro_hint} developments.
 
 Return ONLY valid JSON, no prose."""
@@ -244,7 +646,7 @@ Return ONLY valid JSON, no prose."""
         rag_queries = [
             f"{state['company_name']} competitive moats R&D growth drivers",
             f"{state['company_name']} geographic revenue supply chain tariff risk",
-            f"{state['company_name']} debt interest rate foreign exchange sensitivity",
+            f"{state['company_name']} capital expenditure depreciation margin debt sensitivity",
             f"{state['company_name']} legal antitrust regulatory governance SBC",
         ]
     if not web_queries:
@@ -276,11 +678,11 @@ def researcher_node(state: ResearchState) -> dict[str, Any]:
     g_key = keys.get("GOOGLE_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     ua = keys.get("SEC_EDGAR_USER_AGENT") or os.environ.get("SEC_EDGAR_USER_AGENT")
 
-    # 1. Deterministic DCF Sensitivity Tool (runs once on iteration 0)
+    # 1. Deterministic DCF Sensitivity Tool (aligned with ExpectationInvesting_Code)
     sens = state.get("sensitivity_report") or {}
     if state["iteration"] == 0 and not sens:
         try:
-            sens = run_dcf_sensitivity(state.get("market_data"), state.get("run_cfg"))
+            sens = compute_dcf_sensitivity(state.get("market_data"), state.get("run_cfg"))
         except Exception:
             sens = {}
 
@@ -360,7 +762,7 @@ def critic_node(state: ResearchState) -> dict[str, Any]:
     mk = MARKET_PRESETS[state["market"]]
     chunks = state.get("retrieved_chunks") or []
     web_hits = state.get("web_results") or []
-    sens_block = format_sensitivity_block(state.get("sensitivity_report") or {})
+    sens_block = format_dcf_sensitivity_block(state.get("sensitivity_report") or {})
 
     # Optional single follow-up loop if evidence is thin on iteration 0
     if state["iteration"] == 0 and (len(chunks) + len(web_hits) < 6):
@@ -417,7 +819,10 @@ Return ONLY a JSON object with:
 Our quantitative model (FCFE DCF with Monte Carlo) reports: {state['dcf_context']}
 {sens_block}
 
-Treat the quantitative model as one input. In the Verdict, state whether you agree or disagree with it and why, and use the exact Bear/Base/Bull price targets computed above when available.
+NUMERICAL & VALUATION DISCIPLINE:
+- Copy exact figures (Market-Implied Growth, CapEx/D&A, CapEx % of revenue, and Bear/Base/Bull price targets) verbatim from the quantitative blocks above—never mix up CapEx % of revenue with CapEx/D&A.
+- Treat the quantitative model as one input. In the Verdict, state whether you agree or disagree with it and why, noting if the active growth input differs materially from historical/consensus revenue growth.
+- If a heavy CapEx cycle (CapEx/D&A >= 1.5x) is flagged, explicitly evaluate whether elevated CapEx represents high-ROIC growth investment (supported by backlog/OCF) or structural capital intensity before concluding on valuation.
 
 INDEXED REGULATORY FILINGS (Supabase RAG):
 {filing_block}
